@@ -1463,11 +1463,13 @@ def render_tab_supply_demand(
     )
     if "OBV" in df.columns:
         obv_series = df["OBV"].tail(60)
-        obv_color = "#2e7d32" if float(obv_series.iloc[-1]) >= float(obv_series.iloc[0]) else "#c62828"
+        obv_is_rising = float(obv_series.iloc[-1]) >= float(obv_series.iloc[0])
+        obv_color = "#2e7d32" if obv_is_rising else "#c62828"
+        obv_fill  = "rgba(46,125,50,0.09)" if obv_is_rising else "rgba(198,40,40,0.09)"
         fig_obv.add_trace(
             go.Scatter(x=obv_series.index, y=obv_series.values,
                        name="OBV", line=dict(color=obv_color, width=2),
-                       fill="tozeroy", fillcolor=f"{obv_color}18"),
+                       fill="tozeroy", fillcolor=obv_fill),
             row=1, col=1,
         )
     if "CMF" in df.columns:
