@@ -108,6 +108,16 @@ def _safe_divide(a: float, b: float) -> float | None:
     return a / b if b and b != 0 else None
 
 
+def _score_in_range(score: float, range_str: str) -> bool:
+    """'4.5–5.0점' 형식의 문자열과 score를 비교한다."""
+    try:
+        nums = range_str.replace("점", "").split("–")
+        lo, hi = float(nums[0]), float(nums[1])
+        return lo <= score <= hi
+    except Exception:
+        return False
+
+
 # ──────────────────────────────────────────────
 # Fair Value Calculation
 # ──────────────────────────────────────────────
@@ -950,6 +960,57 @@ def render_tab_undervaluation(
             unsafe_allow_html=True,
         )
 
+        # ── 점수 활용 가이드 ──
+        score_guide = QuantScorer.get_score_guide()
+        total_ranges = score_guide["total"]["ranges"]
+        matched = next(
+            (r for r in total_ranges if _score_in_range(total, r["range"])), None
+        )
+        if matched:
+            st.markdown(
+                f"""
+                <div style="
+                    background: {matched['color']}18;
+                    border-left: 4px solid {matched['color']};
+                    border-radius: 8px;
+                    padding: 0.9rem 1.1rem;
+                    margin-top: 0.8rem;
+                ">
+                  <div style="font-size:0.78rem; color:#555; margin-bottom:0.2rem">
+                    📌 점수 구간: {matched['range']} ({matched['grade']} — {matched['label']})
+                  </div>
+                  <div style="font-size:0.9rem; font-weight:700; color:{matched['color']}; margin-bottom:0.4rem">
+                    투자 행동: {matched['action']}
+                  </div>
+                  <div style="font-size:0.82rem; color:#333; line-height:1.5">
+                    {matched['description']}
+                  </div>
+                </div>
+                """,
+                unsafe_allow_html=True,
+            )
+
+        with st.expander("📖 점수 구간별 상세 가이드 보기"):
+            st.markdown(f"**{score_guide['total']['title']}**")
+            st.caption(score_guide['total']['description'])
+            for r in total_ranges:
+                st.markdown(
+                    f"<span style='color:{r['color']}; font-weight:700'>{r['range']} ({r['grade']} / {r['label']})</span>"
+                    f" — {r['action']}<br><small>{r['description']}</small>",
+                    unsafe_allow_html=True,
+                )
+                st.markdown("")
+
+            st.markdown("---")
+            cat_guide = score_guide["categories"]
+            for key, info in cat_guide.items():
+                with st.container():
+                    st.markdown(f"**{info['name']}**")
+                    st.caption(f"{info['description']}  |  💡 {info['tip']}")
+                    for threshold, desc in info["thresholds"]:
+                        st.markdown(f"&nbsp;&nbsp;• `{threshold}` {desc}", unsafe_allow_html=True)
+                    st.markdown("")
+
     # Right: peer comparison
     with col_r:
         if peer_df is not None and not peer_df.empty:
@@ -1212,6 +1273,290 @@ def render_tab_investment_score(
 
 
 # ──────────────────────────────────────────────
+# Tab 5 – Supply / Demand (수급 분석)
+# ──────────────────────────────────────────────
+
+def render_tab_supply_demand(
+    sd_data: dict,
+    company_name: str,
+) -> None:
+    st.markdown('<span class="step-badge">5단계 · 수급 분석</span>', unsafe_allow_html=True)
+    st.subheader("💰 수급 분석 — 세력의 움직임을 추적")
+    st.caption(
+        "가격·거래량 기반 기술지표(OBV·MFI·CMF)로 기관/세력의 매집 또는 분산 여부를 추정합니다. "
+        "yfinance 데이터 한계로 직접 기관/개인 순매수 데이터는 제공되지 않으며, "
+        "지표 해석은 참고 목적으로만 활용하세요."
+    )
+
+    if not sd_data or "history" not in sd_data:
+        st.warning("⚠️ 수급 분석 데이터를 불러올 수 없습니다. 종목 코드와 인터넷 연결을 확인하세요.")
+        return
+
+    df                    = sd_data["history"]
+    overall_signal        = sd_data.get("overall_signal", "분석 불가")
+    signal_emoji          = sd_data.get("signal_emoji", "⚪")
+    signal_color          = sd_data.get("signal_color", "gray")
+    acc_signals           = sd_data.get("accumulation_signals", 0)
+    dist_signals          = sd_data.get("distribution_signals", 0)
+    patterns              = sd_data.get("patterns", [])
+    latest_mfi            = sd_data.get("latest_mfi", 50.0)
+    latest_cmf            = sd_data.get("latest_cmf", 0.0)
+    latest_rsi            = sd_data.get("latest_rsi", 50.0)
+    price_change_5d       = sd_data.get("price_change_5d", 0.0)
+    price_change_20d      = sd_data.get("price_change_20d", 0.0)
+    vol_ratio             = sd_data.get("vol_ratio", 1.0)
+    obv_trend             = sd_data.get("obv_trend", "—")
+    obv_trend_detail      = sd_data.get("obv_trend_detail", "")
+
+    # ── 종합 신호 배너 ────────────────────────────────────────────────
+    banner_bg = {
+        "green":  "linear-gradient(135deg, #1b5e20 0%, #388e3c 100%)",
+        "red":    "linear-gradient(135deg, #b71c1c 0%, #e53935 100%)",
+        "orange": "linear-gradient(135deg, #e65100 0%, #ff9800 100%)",
+    }.get(signal_color, "linear-gradient(135deg, #37474f 0%, #607d8b 100%)")
+
+    st.markdown(
+        f"""
+        <div style="
+            background:{banner_bg};
+            padding:1.5rem 2rem;
+            border-radius:12px;
+            color:white;
+            text-align:center;
+            margin-bottom:1.4rem;
+        ">
+          <div style="font-size:2.8rem">{signal_emoji}</div>
+          <div style="font-size:1.6rem; font-weight:800; margin:0.2rem 0">{overall_signal}</div>
+          <div style="opacity:0.9; font-size:0.9rem">
+            매집 신호 {acc_signals}개 / 분산 신호 {dist_signals}개 (총 4개 지표 기준)
+          </div>
+        </div>
+        """,
+        unsafe_allow_html=True,
+    )
+
+    # ── 핵심 지표 요약 카드 ──────────────────────────────────────────
+    c1, c2, c3, c4, c5 = st.columns(5)
+    def _mfi_color(v: float) -> str:
+        if v >= 70: return "#b71c1c"
+        if v >= 55: return "#2e7d32"
+        if v <= 30: return "#e65100"
+        return "#555"
+
+    def _cmf_color(v: float) -> str:
+        return "#2e7d32" if v >= 0.05 else ("#b71c1c" if v <= -0.05 else "#555")
+
+    def _rsi_color(v: float) -> str:
+        if v >= 70: return "#b71c1c"
+        if v <= 30: return "#1565c0"
+        return "#555"
+
+    with c1:
+        st.metric("OBV 추세", obv_trend,
+                  help="On-Balance Volume — 거래량 기반 누적 매수/매도 추이")
+    with c2:
+        mfi_lbl = "과매수" if latest_mfi >= 70 else ("과매도" if latest_mfi <= 30 else "중립")
+        st.metric(f"MFI ({mfi_lbl})", f"{latest_mfi:.0f}",
+                  help="Money Flow Index — 자금 유입/유출 강도 (0-100, 70이상=과매수, 30이하=과매도)")
+    with c3:
+        cmf_lbl = "유입" if latest_cmf > 0.05 else ("유출" if latest_cmf < -0.05 else "중립")
+        st.metric(f"CMF ({cmf_lbl})", f"{latest_cmf:+.2f}",
+                  help="Chaikin Money Flow — 세력 자금 흐름 (-1~+1, 양수=매집, 음수=분산)")
+    with c4:
+        rsi_lbl = "과매수" if latest_rsi >= 70 else ("과매도" if latest_rsi <= 30 else "중립")
+        st.metric(f"RSI ({rsi_lbl})", f"{latest_rsi:.0f}",
+                  help="Relative Strength Index — 상대강도지수 (70이상=과매수, 30이하=과매도)")
+    with c5:
+        st.metric("5일 거래량비율", f"{vol_ratio:.1f}x",
+                  delta=f"5d가격 {price_change_5d:+.1f}%",
+                  delta_color="normal" if price_change_5d >= 0 else "inverse",
+                  help="최근 5일 평균거래량 / 최근 20일 평균거래량. 1.0 이상이면 거래량 증가")
+
+    st.markdown("---")
+
+    # ── 감지된 패턴 목록 ─────────────────────────────────────────────
+    st.markdown("#### 📋 감지된 수급 패턴")
+    for p in patterns:
+        st.markdown(p)
+
+    st.markdown("---")
+
+    # ── 차트 1: 가격 + 거래량 (1개월) ───────────────────────────────
+    st.markdown("#### 📈 최근 1개월 가격·거래량 흐름")
+    recent = df.tail(22)
+    fig_pv = make_subplots(
+        rows=2, cols=1,
+        shared_xaxes=True,
+        row_heights=[0.65, 0.35],
+        vertical_spacing=0.05,
+        subplot_titles=(f"{company_name} 가격 (1개월)", "거래량"),
+    )
+    fig_pv.add_trace(
+        go.Candlestick(
+            x=recent.index,
+            open=recent["Open"], high=recent["High"],
+            low=recent["Low"],   close=recent["Close"],
+            name="캔들",
+            increasing_line_color="#2e7d32",
+            decreasing_line_color="#c62828",
+        ),
+        row=1, col=1,
+    )
+    if "MA5" in recent.columns:
+        fig_pv.add_trace(
+            go.Scatter(x=recent.index, y=recent["MA5"],
+                       name="MA5", line=dict(color="#1565c0", width=1.2, dash="dot")),
+            row=1, col=1,
+        )
+    if "MA20" in recent.columns:
+        fig_pv.add_trace(
+            go.Scatter(x=recent.index, y=recent["MA20"],
+                       name="MA20", line=dict(color="#ff8f00", width=1.5)),
+            row=1, col=1,
+        )
+    # 볼린저 밴드
+    if "BB_Upper" in recent.columns and "BB_Lower" in recent.columns:
+        fig_pv.add_trace(
+            go.Scatter(x=recent.index, y=recent["BB_Upper"],
+                       name="BB 상단", line=dict(color="rgba(150,150,150,0.5)", width=1)),
+            row=1, col=1,
+        )
+        fig_pv.add_trace(
+            go.Scatter(x=recent.index, y=recent["BB_Lower"],
+                       name="BB 하단", line=dict(color="rgba(150,150,150,0.5)", width=1),
+                       fill="tonexty", fillcolor="rgba(200,200,200,0.10)"),
+            row=1, col=1,
+        )
+
+    # 거래량 바 (MA20 대비 색 구분)
+    vol_colors_list = []
+    for idx_r in range(len(recent)):
+        c_now  = float(recent["Close"].iloc[idx_r])
+        c_prev = float(recent["Close"].iloc[idx_r - 1]) if idx_r > 0 else c_now
+        vol_colors_list.append("#2e7d32" if c_now >= c_prev else "#c62828")
+
+    fig_pv.add_trace(
+        go.Bar(x=recent.index, y=recent["Volume"],
+               name="거래량", marker_color=vol_colors_list, showlegend=False),
+        row=2, col=1,
+    )
+    if "Vol_MA20" in recent.columns:
+        fig_pv.add_trace(
+            go.Scatter(x=recent.index, y=recent["Vol_MA20"],
+                       name="거래량 MA20", line=dict(color="#ff8f00", width=1.5)),
+            row=2, col=1,
+        )
+    fig_pv.update_layout(
+        height=520, hovermode="x unified", showlegend=True,
+        xaxis_rangeslider_visible=False,
+    )
+    st.plotly_chart(fig_pv, use_container_width=True, key=f"chart_sd_price_{company_name}")
+
+    # ── 차트 2: OBV + CMF ────────────────────────────────────────────
+    st.markdown("#### 📊 OBV (누적 순매수량) & CMF (세력 자금 흐름)")
+    fig_obv = make_subplots(
+        rows=2, cols=1,
+        shared_xaxes=True,
+        row_heights=[0.55, 0.45],
+        vertical_spacing=0.08,
+        subplot_titles=("OBV (On-Balance Volume)", "CMF (Chaikin Money Flow)"),
+    )
+    if "OBV" in df.columns:
+        obv_series = df["OBV"].tail(60)
+        obv_color = "#2e7d32" if float(obv_series.iloc[-1]) >= float(obv_series.iloc[0]) else "#c62828"
+        fig_obv.add_trace(
+            go.Scatter(x=obv_series.index, y=obv_series.values,
+                       name="OBV", line=dict(color=obv_color, width=2),
+                       fill="tozeroy", fillcolor=f"{obv_color}18"),
+            row=1, col=1,
+        )
+    if "CMF" in df.columns:
+        cmf_series = df["CMF"].tail(60)
+        cmf_vals = cmf_series.values
+        cmf_colors = ["#2e7d32" if v >= 0 else "#c62828" for v in cmf_vals]
+        fig_obv.add_trace(
+            go.Bar(x=cmf_series.index, y=cmf_vals,
+                   name="CMF", marker_color=cmf_colors),
+            row=2, col=1,
+        )
+        fig_obv.add_hline(y=0, line_dash="dash", line_color="gray", row=2, col=1)
+        fig_obv.add_hline(y=0.1, line_dash="dot", line_color="#2e7d32",
+                          annotation_text="+0.10 매집선", annotation_position="right",
+                          row=2, col=1)
+        fig_obv.add_hline(y=-0.1, line_dash="dot", line_color="#c62828",
+                          annotation_text="-0.10 분산선", annotation_position="right",
+                          row=2, col=1)
+    fig_obv.update_layout(height=440, hovermode="x unified", showlegend=False)
+    st.plotly_chart(fig_obv, use_container_width=True, key=f"chart_sd_obv_{company_name}")
+
+    # ── 차트 3: MFI + RSI ────────────────────────────────────────────
+    st.markdown("#### 🔢 MFI (자금 유입 강도) & RSI (상대강도)")
+    fig_mfi = make_subplots(
+        rows=2, cols=1,
+        shared_xaxes=True,
+        row_heights=[0.5, 0.5],
+        vertical_spacing=0.08,
+        subplot_titles=("MFI (Money Flow Index)", "RSI"),
+    )
+    if "MFI" in df.columns:
+        mfi_series = df["MFI"].tail(60)
+        fig_mfi.add_trace(
+            go.Scatter(x=mfi_series.index, y=mfi_series.values,
+                       name="MFI", line=dict(color="#6a1b9a", width=2)),
+            row=1, col=1,
+        )
+        for y_val, color, label in [(80, "#c62828", "과매수"), (50, "gray", "중립"), (20, "#1565c0", "과매도")]:
+            fig_mfi.add_hline(y=y_val, line_dash="dash", line_color=color,
+                              annotation_text=f"{y_val} {label}", annotation_position="right",
+                              row=1, col=1)
+    if "RSI" in df.columns:
+        rsi_series = df["RSI"].tail(60)
+        fig_mfi.add_trace(
+            go.Scatter(x=rsi_series.index, y=rsi_series.values,
+                       name="RSI", line=dict(color="#1565c0", width=2)),
+            row=2, col=1,
+        )
+        for y_val, color, label in [(70, "#c62828", "과매수"), (50, "gray", "중립"), (30, "#1565c0", "과매도")]:
+            fig_mfi.add_hline(y=y_val, line_dash="dash", line_color=color,
+                              annotation_text=f"{y_val} {label}", annotation_position="right",
+                              row=2, col=1)
+    fig_mfi.update_layout(height=420, hovermode="x unified", showlegend=False,
+                          yaxis=dict(range=[0, 100]), yaxis2=dict(range=[0, 100]))
+    st.plotly_chart(fig_mfi, use_container_width=True, key=f"chart_sd_mfi_{company_name}")
+
+    # ── 해석 가이드 ──────────────────────────────────────────────────
+    with st.expander("📖 수급 지표 해석 가이드"):
+        st.markdown("""
+**OBV (On-Balance Volume)**
+- 주가가 전일보다 상승하면 거래량 더하고, 하락하면 빼는 누적 지표
+- **OBV 상승 + 주가 상승** → 진짜 상승 (세력 매집 확인)
+- **OBV 하락 + 주가 상승** → 가짜 상승 (흔들기 의심, 세력 분산 중)
+- **OBV 상승 + 주가 횡보** → 조용한 매집 신호
+
+**CMF (Chaikin Money Flow, -1~+1)**
+- 0.1 이상 → 세력 자금 순유입 (매집 신호)
+- -0.1 이하 → 세력 자금 순유출 (분산/매도 신호)
+- -0.1~+0.1 → 중립 (추세 불명확)
+
+**MFI (Money Flow Index, 0~100)**
+- 거래량 가중 RSI로 자금 유입 강도를 측정
+- 80 이상 → 과매수 구간 (단기 고점 주의)
+- 20 이하 → 과매도 구간 (저가 매수 기회 탐색)
+- 50~60 → 완만한 자금 유입 (매집 진행 가능)
+
+**매집 vs 흔들기 구분법**
+| 패턴 | 설명 |
+|------|------|
+| 주가↑ + 거래량↑ + OBV↑ | 세력 매집 확인 (강한 매수 신호) |
+| 주가↓ + 거래량↑ + OBV↓ | 세력 분산/투매 (매도 주의) |
+| 주가↑ + 거래량↓ + OBV↓ | 흔들기 의심 (세력이 고가에 팔며 개인 유인) |
+| 주가↓ + 거래량↓ | 자연스러운 조정 (관망 권장) |
+
+> ⚠️ 단기 지표는 노이즈가 많습니다. 최소 2~3개 지표가 동시에 신호를 낼 때만 의미 있는 신호로 해석하세요.
+        """)
+
+
+# ──────────────────────────────────────────────
 # Single-ticker data collection (캐시 포함, UI 없음)
 # ──────────────────────────────────────────────
 
@@ -1367,6 +1712,14 @@ def _collect_ticker_data(
         "image_data":          None,
     }
 
+    # ── 수급 분석 (캐시 제외 — 매번 신선한 데이터로) ──────────────
+    _s(f"📊 {company_name} 수급 분석 중…")
+    try:
+        sd_data = fetcher.get_supply_demand_data()
+    except Exception:
+        sd_data = {}
+    data["supply_demand"] = sd_data
+
     # 캐시 저장 (직렬화 가능한 키만 저장)
     try:
         cache_manager.save(fetcher.ticker, data)
@@ -1404,6 +1757,7 @@ def _render_results(
     business_sector_info = data.get("business_sector_info", {})
     quant_result        = data.get("quant_result", {})
     image_data          = data.get("image_data")
+    supply_demand        = data.get("supply_demand", {})
 
     if cache_info:
         next_r = cache_info["next_refresh"]
@@ -1440,8 +1794,8 @@ def _render_results(
         with c4:
             st.metric("PBR", fmt_ratio(pbr))
 
-    tab1, tab2, tab3, tab4 = st.tabs(
-        ["📊 재무 데이터", "💬 AI 해석", "🔍 저평가 분석", "🏆 투자 점수 & 전략"]
+    tab1, tab2, tab3, tab4, tab5 = st.tabs(
+        ["📊 재무 데이터", "💬 AI 해석", "🔍 저평가 분석", "🏆 투자 점수 & 전략", "💰 수급 분석"]
     )
     with tab1:
         render_tab_financials(
@@ -1459,6 +1813,17 @@ def _render_results(
             quant_result, investment_data, dca_results,
             monthly_amount, dca_years, company_name, currency, bool(api_key),
         )
+    with tab5:
+        # 수급 데이터가 캐시에서 없으면 실시간 재조회
+        sd = supply_demand
+        if not sd:
+            try:
+                from data.fetcher import FinancialDataFetcher as _FDF
+                _tmp = _FDF(company_name)
+                sd = _tmp.get_supply_demand_data()
+            except Exception:
+                sd = {}
+        render_tab_supply_demand(sd, company_name)
 
 
 # ──────────────────────────────────────────────
@@ -1852,6 +2217,14 @@ def run_analysis(cfg: dict) -> None:
     status.empty()
     progress.empty()
 
+    # ── 수급 분석 (캐시 제외) ────────────────────
+    _sd: dict = {}
+    if fetcher:
+        try:
+            _sd = fetcher.get_supply_demand_data()
+        except Exception:
+            _sd = {}
+
     # ── 캐시 저장 ─────────────────────────────
     if fetcher:
         try:
@@ -1895,6 +2268,7 @@ def run_analysis(cfg: dict) -> None:
             "business_sector_info": business_sector_info,
             "quant_result":        quant_result,
             "image_data":          image_data,
+            "supply_demand":       _sd,
         },
         api_key=api_key,
         monthly_amount=monthly_amount,

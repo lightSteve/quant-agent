@@ -180,10 +180,25 @@ class FinancialDataFetcher:
         i = self.info
         # history 기반 현재가 우선 — KR 종목에서 info 가격이 지연되는 문제 방지
         current_price = self.get_live_price() or i.get("currentPrice") or i.get("regularMarketPrice")
+
+        # PER — yfinance가 한국주 trailingPE를 누락할 때 수동 계산
+        pe_ratio = i.get("trailingPE")
+        if pe_ratio is None or pe_ratio <= 0:
+            eps = i.get("trailingEps")
+            if eps and eps > 0 and current_price and current_price > 0:
+                pe_ratio = round(current_price / eps, 2)
+
+        # PBR — bookValue(BPS) 기반 수동 계산 폴백
+        pb_ratio = i.get("priceToBook")
+        if pb_ratio is None or pb_ratio <= 0:
+            bps = i.get("bookValue")
+            if bps and bps > 0 and current_price and current_price > 0:
+                pb_ratio = round(current_price / bps, 2)
+
         return {
-            "pe_ratio": i.get("trailingPE"),
+            "pe_ratio": pe_ratio,
             "forward_pe": i.get("forwardPE"),
-            "pb_ratio": i.get("priceToBook"),
+            "pb_ratio": pb_ratio,
             "ps_ratio": i.get("priceToSalesTrailingTwelveMonths"),
             "market_cap": i.get("marketCap"),
             "enterprise_value": i.get("enterpriseValue"),
@@ -309,3 +324,232 @@ class FinancialDataFetcher:
             pass
 
         return results
+
+    # ------------------------------------------------------------------
+    # Supply / demand (수급) analysis
+    # ------------------------------------------------------------------
+
+    def get_supply_demand_data(self) -> Dict[str, Any]:
+        """
+        최근 3개월 가격·거래량 데이터를 기반으로 수급 기술지표를 계산한다.
+
+        Returns dict with:
+          history        — full 3-month DataFrame with indicators
+          recent_5d      — last 5 days slice
+          recent_20d     — last 20 days slice
+          latest_mfi     — current Money Flow Index (0-100)
+          latest_cmf     — current Chaikin Money Flow (-1 ~ +1)
+          latest_rsi     — current RSI
+          obv_trend      — "증가" | "감소"
+          obv_trend_detail — short description
+          price_change_5d  — 5-day price change %
+          price_change_20d — 20-day price change %
+          vol_ratio        — 5d avg vol / 20d avg vol
+          accumulation_signals  — count 0-4
+          distribution_signals  — count 0-4
+          overall_signal        — "매집 의심" | "분산/흔들기 의심" | "혼조세 (관망)"
+          signal_color          — "green" | "red" | "orange"
+          signal_emoji          — 🟢 | 🔴 | 🟡
+          patterns              — list of detected pattern strings
+        """
+        try:
+            hist = self._yf.history(period="3mo")
+            if hist is None or hist.empty or len(hist) < 10:
+                return {}
+        except Exception:
+            return {}
+
+        df = hist[["Open", "High", "Low", "Close", "Volume"]].copy()
+        df = df.dropna(subset=["Close", "Volume"])
+        if len(df) < 10:
+            return {}
+
+        # ── OBV (On-Balance Volume) ──────────────────────────────────
+        obv_vals: list[float] = [0.0]
+        for idx in range(1, len(df)):
+            prev_close = df["Close"].iloc[idx - 1]
+            curr_close = df["Close"].iloc[idx]
+            vol = float(df["Volume"].iloc[idx])
+            if curr_close > prev_close:
+                obv_vals.append(obv_vals[-1] + vol)
+            elif curr_close < prev_close:
+                obv_vals.append(obv_vals[-1] - vol)
+            else:
+                obv_vals.append(obv_vals[-1])
+        df["OBV"] = obv_vals
+
+        # ── Money Flow Index (MFI, period=14) ───────────────────────
+        typical = (df["High"] + df["Low"] + df["Close"]) / 3
+        money_flow = typical * df["Volume"]
+
+        pos_mf: list[float] = []
+        neg_mf: list[float] = []
+        for idx in range(len(df)):
+            if idx == 0:
+                pos_mf.append(0.0)
+                neg_mf.append(0.0)
+            elif typical.iloc[idx] > typical.iloc[idx - 1]:
+                pos_mf.append(float(money_flow.iloc[idx]))
+                neg_mf.append(0.0)
+            else:
+                pos_mf.append(0.0)
+                neg_mf.append(float(money_flow.iloc[idx]))
+
+        pos_s = pd.Series(pos_mf, index=df.index).rolling(14).sum()
+        neg_s = pd.Series(neg_mf, index=df.index).rolling(14).sum()
+        mfr = pos_s / (neg_s + 1e-10)
+        df["MFI"] = (100 - 100 / (1 + mfr)).values
+
+        # ── Chaikin Money Flow (CMF, period=20) ──────────────────────
+        hl_range = df["High"] - df["Low"]
+        clv = ((df["Close"] - df["Low"]) - (df["High"] - df["Close"])) / hl_range.replace(0, 1e-10)
+        mfv = clv * df["Volume"]
+        df["CMF"] = mfv.rolling(20).sum() / df["Volume"].rolling(20).sum()
+
+        # ── RSI (period=14) ──────────────────────────────────────────
+        delta = df["Close"].diff()
+        gain = delta.clip(lower=0).rolling(14).mean()
+        loss = (-delta.clip(upper=0)).rolling(14).mean()
+        df["RSI"] = (100 - 100 / (1 + gain / (loss + 1e-10))).values
+
+        # ── Volume moving averages ────────────────────────────────────
+        df["Vol_MA5"]  = df["Volume"].rolling(5).mean()
+        df["Vol_MA20"] = df["Volume"].rolling(20).mean()
+
+        # ── Price moving averages ─────────────────────────────────────
+        df["MA5"]  = df["Close"].rolling(5).mean()
+        df["MA20"] = df["Close"].rolling(20).mean()
+
+        # ── Bollinger Bands (period=20) ───────────────────────────────
+        df["BB_Mid"]   = df["Close"].rolling(20).mean()
+        bb_std         = df["Close"].rolling(20).std()
+        df["BB_Upper"] = df["BB_Mid"] + 2 * bb_std
+        df["BB_Lower"] = df["BB_Mid"] - 2 * bb_std
+
+        # ── Summary statistics ────────────────────────────────────────
+        n = len(df)
+        recent_5d  = df.tail(5)
+        recent_20d = df.tail(20)
+
+        def _safe_val(series: "pd.Series", default: float = 0.0) -> float:
+            val = series.iloc[-1]
+            return float(val) if not pd.isna(val) else default
+
+        latest_mfi = _safe_val(df["MFI"], 50.0)
+        latest_cmf = _safe_val(df["CMF"], 0.0)
+        latest_rsi = _safe_val(df["RSI"], 50.0)
+        latest_obv = float(df["OBV"].iloc[-1])
+        prev_obv   = float(df["OBV"].iloc[max(0, n - 6)])
+        obv_trend  = "증가" if latest_obv > prev_obv else "감소"
+
+        price_now   = float(df["Close"].iloc[-1])
+        price_5d    = float(df["Close"].iloc[max(0, n - 6)])
+        price_20d   = float(df["Close"].iloc[max(0, n - 21)])
+        price_change_5d  = (price_now - price_5d)  / price_5d  * 100 if price_5d  > 0 else 0.0
+        price_change_20d = (price_now - price_20d) / price_20d * 100 if price_20d > 0 else 0.0
+
+        vol_5d_avg  = float(recent_5d["Volume"].mean())
+        vol_20d_avg = float(recent_20d["Volume"].mean())
+        vol_ratio   = vol_5d_avg / vol_20d_avg if vol_20d_avg > 0 else 1.0
+
+        # ── Signal scoring ────────────────────────────────────────────
+        accumulation_signals = 0
+        distribution_signals = 0
+        patterns: list[str] = []
+
+        # OBV
+        if obv_trend == "증가":
+            accumulation_signals += 1
+            patterns.append("✅ OBV 상승 — 순매수 자금 유입 중")
+        else:
+            distribution_signals += 1
+            patterns.append("❌ OBV 하락 — 순매도 압력 우위")
+
+        # MFI
+        if latest_mfi >= 60:
+            accumulation_signals += 1
+            patterns.append(f"✅ MFI {latest_mfi:.0f} — 강한 자금 유입 (매집 신호)")
+        elif latest_mfi >= 50:
+            accumulation_signals += 1
+            patterns.append(f"🟡 MFI {latest_mfi:.0f} — 약한 자금 유입")
+        elif latest_mfi <= 30:
+            distribution_signals += 1
+            patterns.append(f"❌ MFI {latest_mfi:.0f} — 과매도 구간 (세력 매도 또는 저가 매집 기회)")
+        else:
+            distribution_signals += 1
+            patterns.append(f"🟡 MFI {latest_mfi:.0f} — 자금 유출 우위")
+
+        # CMF
+        if latest_cmf >= 0.1:
+            accumulation_signals += 1
+            patterns.append(f"✅ CMF +{latest_cmf:.2f} — 세력 자금 순유입")
+        elif latest_cmf > 0:
+            accumulation_signals += 1
+            patterns.append(f"🟡 CMF +{latest_cmf:.2f} — 소폭 자금 유입")
+        elif latest_cmf <= -0.1:
+            distribution_signals += 1
+            patterns.append(f"❌ CMF {latest_cmf:.2f} — 세력 자금 순유출 (분산 의심)")
+        else:
+            distribution_signals += 1
+            patterns.append(f"🟡 CMF {latest_cmf:.2f} — 소폭 자금 유출")
+
+        # Price-volume pattern
+        if price_change_5d > 1.0 and vol_ratio > 1.2:
+            accumulation_signals += 1
+            patterns.append(f"✅ 주가 상승({price_change_5d:+.1f}%) + 거래량 급증({vol_ratio:.1f}x) — 강한 매집 패턴")
+        elif price_change_5d > 1.0 and vol_ratio < 0.8:
+            patterns.append(f"⚠️ 주가 상승({price_change_5d:+.1f}%) + 거래량 감소 — 신뢰도 낮음 (흔들기 의심)")
+        elif price_change_5d < -1.0 and vol_ratio > 1.2:
+            distribution_signals += 1
+            patterns.append(f"❌ 주가 하락({price_change_5d:+.1f}%) + 거래량 급증({vol_ratio:.1f}x) — 매도/분산 패턴")
+        elif price_change_5d < -1.0 and vol_ratio < 0.8:
+            patterns.append(f"🟡 주가 하락({price_change_5d:+.1f}%) + 거래량 감소 — 자연스러운 조정 (관망)")
+        else:
+            patterns.append(f"🟡 주가 변동({price_change_5d:+.1f}%) 거래량 비율({vol_ratio:.1f}x) — 뚜렷한 신호 없음")
+
+        # RSI context
+        if latest_rsi >= 70:
+            patterns.append(f"⚠️ RSI {latest_rsi:.0f} — 과매수 구간 (단기 조정 가능성)")
+        elif latest_rsi <= 30:
+            patterns.append(f"💡 RSI {latest_rsi:.0f} — 과매도 구간 (저가 매수 기회 탐색)")
+        else:
+            patterns.append(f"📊 RSI {latest_rsi:.0f} — 중립 구간")
+
+        # ── Overall assessment ────────────────────────────────────────
+        if accumulation_signals >= 3:
+            overall_signal = "매집 의심"
+            signal_color   = "green"
+            signal_emoji   = "🟢"
+            obv_trend_detail = "OBV 상승 추세 — 저점 매집 가능성"
+        elif distribution_signals >= 3:
+            overall_signal = "분산/흔들기 의심"
+            signal_color   = "red"
+            signal_emoji   = "🔴"
+            obv_trend_detail = "OBV 하락 추세 — 세력 물량 소화 가능성"
+        else:
+            overall_signal = "혼조세 (관망)"
+            signal_color   = "orange"
+            signal_emoji   = "🟡"
+            obv_trend_detail = "OBV 방향 불명확 — 추세 확인 대기"
+
+        return {
+            "history":               df,
+            "recent_5d":             recent_5d,
+            "recent_20d":            recent_20d,
+            "latest_mfi":            latest_mfi,
+            "latest_cmf":            latest_cmf,
+            "latest_rsi":            latest_rsi,
+            "obv_trend":             obv_trend,
+            "obv_trend_detail":      obv_trend_detail,
+            "price_change_5d":       price_change_5d,
+            "price_change_20d":      price_change_20d,
+            "vol_ratio":             vol_ratio,
+            "vol_5d_avg":            vol_5d_avg,
+            "vol_20d_avg":           vol_20d_avg,
+            "accumulation_signals":  accumulation_signals,
+            "distribution_signals":  distribution_signals,
+            "overall_signal":        overall_signal,
+            "signal_color":          signal_color,
+            "signal_emoji":          signal_emoji,
+            "patterns":              patterns,
+        }
